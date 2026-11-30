@@ -1,6 +1,7 @@
 import calendar
 import re
 import unicodedata
+import zlib
 from datetime import date, datetime, timedelta
 from html import escape
 
@@ -18,6 +19,7 @@ MESI = [
     "Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno",
     "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre",
 ]
+GIORNI_SETT = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
 
 PALETTE = [
     "#1e88e5", "#e53935", "#43a047", "#8e24aa", "#fb8c00",
@@ -194,8 +196,6 @@ with tab_cal:
                 f"· € {r['price_eur']:.0f}"
             )
 
-        GIORNI_SETT = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
-
         # fuori dal form: cambiando modalità si aggiornano i campi sotto
         modo_giorni = st.radio(
             "Come scegli i giorni",
@@ -203,6 +203,49 @@ with tab_cal:
             horizontal=True,
             key="slot_modo",
         )
+
+        if "slot_giorni" not in st.session_state:
+            st.session_state["slot_giorni"] = []
+        if "slot_pick" not in st.session_state:
+            st.session_state["slot_pick"] = None
+
+        def _aggiungi_o_togli_giorno():
+            """Ogni data scelta nel calendario entra nell'elenco; se c'è già, esce."""
+            d = st.session_state["slot_pick"]
+            if d is None:
+                return
+            scelti = st.session_state["slot_giorni"]
+            if d in scelti:
+                scelti.remove(d)
+            else:
+                scelti.append(d)
+                scelti.sort()
+            st.session_state["slot_pick"] = None  # pronto per la data successiva
+
+        if modo_giorni == "Giorni a scelta":
+            st.date_input(
+                "Aggiungi un giorno",
+                min_value=date.today(),
+                key="slot_pick",
+                on_change=_aggiungi_o_togli_giorno,
+                help="Ogni data che scegli si aggiunge all'elenco. "
+                     "Sceglierla di nuovo la toglie.",
+            )
+            scelti_txt = st.session_state["slot_giorni"]
+            g1, g2 = st.columns([5, 1])
+            if scelti_txt:
+                g1.markdown(
+                    f"**{len(scelti_txt)} giorni selezionati:** "
+                    + ", ".join(
+                        f"{GIORNI_SETT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
+                        for d in scelti_txt
+                    )
+                )
+                if g2.button("Svuota", key="slot_svuota", use_container_width=True):
+                    st.session_state["slot_giorni"] = []
+                    st.rerun()
+            else:
+                g1.caption("Nessun giorno selezionato: scegli le date dal calendario.")
 
         with st.form("nuovi_slot"):
             s_cat = st.selectbox(
@@ -212,20 +255,7 @@ with tab_cal:
                 key="slot_cat",
             )
 
-            if modo_giorni == "Giorni a scelta":
-                _oggi = date.today()
-                s_days = st.multiselect(
-                    "Giorni",
-                    options=[_oggi + timedelta(days=i) for i in range(366)],
-                    default=[_oggi],
-                    format_func=lambda d: (
-                        f"{GIORNI_SETT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
-                    ),
-                    key="slot_days",
-                    placeholder="Scegli o scrivi le date (es. 12/12)",
-                    help="Puoi selezionare quanti giorni vuoi, anche non consecutivi.",
-                )
-            else:
+            if modo_giorni != "Giorni a scelta":
                 r1, r2 = st.columns(2)
                 s_dal = r1.date_input("Dal", value=date.today(), key="slot_dal")
                 s_al = r2.date_input(
@@ -254,7 +284,9 @@ with tab_cal:
         if crea_slot:
             errore_giorni = None
             if modo_giorni == "Giorni a scelta":
-                giorni = sorted(set(s_days))
+                giorni = [
+                    d for d in st.session_state["slot_giorni"] if d >= date.today()
+                ]
             elif s_al < s_dal:
                 giorni = []
                 errore_giorni = "La data «Al» è precedente alla data «Dal»."
@@ -266,7 +298,6 @@ with tab_cal:
                 ]
             if not giorni and not errore_giorni:
                 errore_giorni = "Seleziona almeno un giorno."
-
             orari = []
             errore = None
             for raw in s_times.split(","):
@@ -300,6 +331,7 @@ with tab_cal:
                     st.session_state["msg_slot"] = (
                         f"{len(ids)} slot creati ({ids[0]} → {ids[-1]})."
                     )
+                    st.session_state["slot_giorni"] = []
                 if bloccati:
                     st.session_state["warn_slot"] = (
                         f"{len(bloccati)} slot non creati: si sovrappongono "
@@ -382,126 +414,244 @@ with tab_cal:
             f"{len(del_mese)} slot in {MESI[mese_cal - 1].lower()}"
         )
 
+        # ---------- modifica / elimina (solo slot futuri) ----------
         st.divider()
-        st.subheader("Modifica o elimina uno slot")
+        st.subheader("Modifica o elimina slot")
 
         vista_slot = vista_slot.sort_values(["date", "time"])
+        futuri = vista_slot[vista_slot["date"] >= date.today()]
 
-        if not vista_slot.empty:
-            def _label_slot(sid: str) -> str:
-                r = vista_slot[vista_slot["slot_id"] == sid].iloc[0]
-                return (
-                    f"{sid} · {r['date'].strftime('%d/%m/%Y')} {r['time']} · "
-                    f"{r['name']} ({r['prenotati']}/{r['capacity']})"
+        if futuri.empty:
+            st.info("Nessuno slot futuro.")
+        else:
+            st.caption("Spunta gli slot da modificare o eliminare (solo slot futuri).")
+            tutti = st.checkbox("Seleziona tutti gli slot in elenco", key="slot_tutti")
+
+            # la chiave cambia con le righe mostrate: le spunte non finiscono
+            # sulle righe sbagliate quando cambi i giorni selezionati
+            firma = zlib.crc32("|".join(futuri["slot_id"]).encode())
+            tab_slot = pd.DataFrame({
+                "seleziona": [tutti] * len(futuri),
+                "slot": futuri["slot_id"].values,
+                "giorno": [
+                    f"{GIORNI_SETT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
+                    for d in futuri["date"]
+                ],
+                "ora": futuri["time"].values,
+                "test": futuri["name"].values,
+                "coach": futuri["coach"].values,
+                "stato": futuri["stato"].values,
+                "posti": [
+                    f"{p}/{c}"
+                    for p, c in zip(futuri["prenotati"], futuri["capacity"])
+                ],
+                "nota": futuri["note"].values,
+            })
+            mod_slot = st.data_editor(
+                tab_slot,
+                use_container_width=True,
+                hide_index=True,
+                key=f"ed_slot_{firma}_{tutti}",
+                column_config={"seleziona": st.column_config.CheckboxColumn("✓")},
+                disabled=[c for c in tab_slot.columns if c != "seleziona"],
+            )
+            scelti = list(mod_slot.loc[mod_slot["seleziona"], "slot"])
+            sel_df = futuri[futuri["slot_id"].isin(scelti)]
+
+            if sel_df.empty:
+                st.caption("Spunta uno o più slot per modificarli o eliminarli.")
+            else:
+                prenotati_sel = sel_df[sel_df["prenotati"] > 0]
+                da_mod = sel_df[sel_df["prenotati"] == 0]
+                firma_sel = zlib.crc32("|".join(sel_df["slot_id"]).encode())
+
+                azione = st.radio(
+                    f"{len(sel_df)} slot selezionati",
+                    ["✏️ Modifica", "🗑️ Elimina"],
+                    horizontal=True,
+                    key="slot_azione",
                 )
 
-            with st.expander("✏️ Modifica o elimina uno slot"):
-                sid_sel = st.selectbox(
-                    "Slot",
-                    options=list(vista_slot["slot_id"]),
-                    format_func=_label_slot,
-                    key="slot_edit_sel",
-                )
-                riga_slot = vista_slot[vista_slot["slot_id"] == sid_sel].iloc[0]
-
-                st.markdown("**Modifica**")
-                if riga_slot["prenotati"] > 0:
-                    st.info(
-                        "Questo slot ha già una prenotazione e non è modificabile. "
-                        "Per spostarlo annulla la prenotazione e reinseriscila, "
-                        "così il cliente riceve le email corrette."
-                    )
-                elif categories.empty:
-                    st.caption("Nessuna categoria disponibile.")
-                else:
-                    ids_cat = list(categories["category_id"])
-                    idx_cat = (
-                        ids_cat.index(riga_slot["category_id"])
-                        if riga_slot["category_id"] in ids_cat else 0
-                    )
-                    with st.form(f"modifica_slot_{sid_sel}"):
-                        e1, e2 = st.columns(2)
-                        e_date = e1.date_input(
-                            "Data", value=riga_slot["date"],
-                            key=f"slot_e_date_{sid_sel}",
+                # ---------------- MODIFICA ----------------
+                if azione == "✏️ Modifica":
+                    if not prenotati_sel.empty:
+                        st.info(
+                            f"{len(prenotati_sel)} degli slot selezionati hanno già "
+                            "una prenotazione e non vengono modificati. Per spostarli "
+                            "annulla la prenotazione e reinseriscila, così il cliente "
+                            "riceve le email corrette."
                         )
-                        e_time = e2.text_input(
-                            "Ora (HH:MM)", value=str(riga_slot["time"]),
-                            key=f"slot_e_time_{sid_sel}",
-                        )
-                        e_cat = st.selectbox(
-                            "Tipo di test",
-                            options=ids_cat,
-                            index=idx_cat,
-                            format_func=_label_cat_new,
-                            key=f"slot_e_cat_{sid_sel}",
-                        )
-                        e3, e4 = st.columns(2)
-                        e_cap = e3.number_input(
-                            "Posti", min_value=1, max_value=50,
-                            value=int(riga_slot["capacity"]),
-                            key=f"slot_e_cap_{sid_sel}",
-                        )
-                        e_note = e4.text_input(
-                            "Nota interna", value=str(riga_slot["note"]),
-                            key=f"slot_e_note_{sid_sel}",
-                        )
-                        salva_slot = st.form_submit_button("Salva modifiche")
-
-                    if salva_slot:
-                        try:
-                            ora_new = datetime.strptime(
-                                e_time.strip(), "%H:%M"
-                            ).strftime("%H:%M")
-                        except ValueError:
-                            ora_new = None
-
-                        if ora_new is None:
-                            st.error(
-                                f"Orario non valido: «{e_time}». Usa il formato HH:MM."
-                            )
-                        else:
-                            _, bloccati_edit = data.check_new_slots(
-                                [(e_date, ora_new)], e_cat,
-                                slots[slots["slot_id"] != sid_sel],
-                                categories, bookings,
-                            )
-                            if bloccati_edit:
-                                st.error(
-                                    "Modifica non salvata: " + bloccati_edit[0][2]
-                                )
-                            elif data.update_slot(
-                                slot_id=sid_sel,
-                                date_str=e_date.isoformat(),
-                                time_str=ora_new,
-                                category_id=e_cat,
-                                capacity=int(e_cap),
-                                note=e_note,
-                            ):
-                                st.session_state["msg_slot"] = (
-                                    f"{sid_sel} aggiornato: "
-                                    f"{e_date.strftime('%d/%m/%Y')} alle {ora_new}."
-                                )
-                                st.rerun()
-                            else:
-                                st.error("Slot non trovato.")
-
-                st.divider()
-                st.markdown("**Elimina**")
-                if riga_slot["prenotati"] > 0:
-                    st.caption(
-                        "Eliminando lo slot la prenotazione resta nel foglio "
-                        "ma senza appuntamento: meglio annullarla prima."
-                    )
-                conferma = st.checkbox(
-                    f"Confermo l'eliminazione di {sid_sel}", key="slot_del_ok"
-                )
-                if st.button("Elimina slot", key="slot_del_btn") and conferma:
-                    if data.delete_slot(sid_sel):
-                        st.session_state["msg_slot"] = f"{sid_sel} eliminato."
-                        st.rerun()
+                    if da_mod.empty:
+                        pass
+                    elif categories.empty:
+                        st.caption("Nessuna categoria disponibile.")
                     else:
-                        st.error("Slot non trovato.")
+                        ids_cat = list(categories["category_id"])
+                        singolo = len(da_mod) == 1
+
+                        with st.form(f"modifica_slot_{firma_sel}"):
+                            if singolo:
+                                r0 = da_mod.iloc[0]
+                                st.caption(f"Modifichi {r0['slot_id']}.")
+                                e1, e2 = st.columns(2)
+                                e_date = e1.date_input(
+                                    "Data", value=r0["date"], min_value=date.today(),
+                                )
+                                e_time = e2.text_input(
+                                    "Ora (HH:MM)", value=str(r0["time"]),
+                                )
+                                e_cat = st.selectbox(
+                                    "Tipo di test",
+                                    options=ids_cat,
+                                    index=(
+                                        ids_cat.index(r0["category_id"])
+                                        if r0["category_id"] in ids_cat else 0
+                                    ),
+                                    format_func=_label_cat_new,
+                                )
+                                e3, e4 = st.columns(2)
+                                e_cap = e3.number_input(
+                                    "Posti", min_value=1, max_value=50,
+                                    value=int(r0["capacity"]),
+                                )
+                                e_note = e4.text_input(
+                                    "Nota interna", value=str(r0["note"]),
+                                )
+                                e_shift = 0
+                                cambia_nota = True
+                            else:
+                                st.caption(
+                                    f"Modifichi {len(da_mod)} slot insieme: "
+                                    "i campi lasciati così non cambiano."
+                                )
+                                e1, e2 = st.columns(2)
+                                e_shift = e1.number_input(
+                                    "Sposta di N giorni",
+                                    min_value=-365, max_value=365, value=0,
+                                    help="0 = stessa data · 7 = una settimana dopo "
+                                         "· -1 = il giorno prima",
+                                )
+                                e_time = e2.text_input(
+                                    "Nuova ora (HH:MM)", value="",
+                                    placeholder="vuoto = non cambiare",
+                                )
+                                e_cat = st.selectbox(
+                                    "Tipo di test",
+                                    options=[""] + ids_cat,
+                                    format_func=lambda c: (
+                                        "— non cambiare —" if c == ""
+                                        else _label_cat_new(c)
+                                    ),
+                                )
+                                e3, e4 = st.columns(2)
+                                e_cap = e3.number_input(
+                                    "Posti", min_value=0, max_value=50, value=0,
+                                    help="0 = non cambiare",
+                                )
+                                e_note = e4.text_input("Nuova nota interna", value="")
+                                cambia_nota = st.checkbox(
+                                    "Sostituisci la nota (anche lasciandola vuota)"
+                                )
+                                e_date = None
+                            salva_slot = st.form_submit_button(
+                                "Salva modifiche", type="primary"
+                            )
+
+                        if salva_slot:
+                            errori = []
+                            ora_new = None
+                            if e_time.strip():
+                                try:
+                                    ora_new = datetime.strptime(
+                                        e_time.strip(), "%H:%M"
+                                    ).strftime("%H:%M")
+                                except ValueError:
+                                    errori.append(
+                                        f"Orario non valido: «{e_time}». "
+                                        "Usa il formato HH:MM."
+                                    )
+                            elif singolo:
+                                errori.append("Inserisci l'ora.")
+
+                            nuovi = []
+                            if not errori:
+                                for r in da_mod.itertuples(index=False):
+                                    nuovi.append({
+                                        "slot_id": r.slot_id,
+                                        "date": (
+                                            e_date if singolo
+                                            else r.date + timedelta(days=int(e_shift))
+                                        ),
+                                        "time": ora_new or r.time,
+                                        "category_id": e_cat or r.category_id,
+                                        "capacity": int(e_cap) or int(r.capacity),
+                                        "note": e_note if cambia_nota else str(r.note),
+                                    })
+
+                                altri = slots[~slots["slot_id"].isin(da_mod["slot_id"])]
+                                for n in nuovi:
+                                    quando = (
+                                        f"{n['date'].strftime('%d/%m/%Y')} {n['time']}"
+                                    )
+                                    if n["date"] < date.today():
+                                        errori.append(
+                                            f"{n['slot_id']}: la nuova data "
+                                            f"{n['date'].strftime('%d/%m/%Y')} "
+                                            "è nel passato."
+                                        )
+                                        continue
+                                    _, bl = data.check_new_slots(
+                                        [(n["date"], n["time"])], n["category_id"],
+                                        altri, categories, bookings,
+                                    )
+                                    if bl:
+                                        errori.append(
+                                            f"{n['slot_id']} ({quando}): {bl[0][2]}"
+                                        )
+
+                            if errori:
+                                st.error(
+                                    "Nessuna modifica salvata:\n\n"
+                                    + "\n".join(f"- {e}" for e in errori)
+                                )
+                            else:
+                                with st.spinner("Salvo..."):
+                                    n_ok = sum(
+                                        bool(data.update_slot(
+                                            slot_id=n["slot_id"],
+                                            date_str=n["date"].isoformat(),
+                                            time_str=n["time"],
+                                            category_id=n["category_id"],
+                                            capacity=n["capacity"],
+                                            note=n["note"],
+                                        ))
+                                        for n in nuovi
+                                    )
+                                st.session_state["msg_slot"] = f"{n_ok} slot aggiornati."
+                                st.rerun()
+
+                # ---------------- ELIMINA ----------------
+                else:
+                    if not prenotati_sel.empty:
+                        st.warning(
+                            f"{len(prenotati_sel)} degli slot selezionati hanno "
+                            "prenotazioni: eliminandoli la prenotazione resta nel "
+                            "foglio ma senza appuntamento. Meglio annullarle prima."
+                        )
+                    conferma = st.checkbox(
+                        f"Confermo l'eliminazione di {len(sel_df)} slot",
+                        key=f"slot_del_ok_{firma_sel}",
+                    )
+                    if st.button(
+                        "Elimina slot selezionati", type="primary",
+                        key="slot_del_btn", disabled=not conferma,
+                    ):
+                        with st.spinner("Elimino..."):
+                            n_ok = sum(
+                                bool(data.delete_slot(s)) for s in sel_df["slot_id"]
+                            )
+                        st.session_state["msg_slot"] = f"{n_ok} slot eliminati."
+                        st.rerun()
 
         st.divider()
         st.markdown("**Elenco slot**")
